@@ -2,7 +2,7 @@ name: Daily refresh
 
 on:
   schedule:
-    - cron: "45 23 * * 0-4"   # 07:45 Singapore time, Mon-Fri (23:45 UTC Sun-Thu)
+    - cron: "20 21 * * *"     # 05:20 Singapore time every day (21:20 UTC), ~20 min after the US close; Sat/Sun runs pick up Friday and late Treasury prints
   workflow_dispatch:           # "Run workflow" button for a manual refresh
   push:                        # rebuild as soon as code changes land on main
     branches: [main]
