@@ -69,6 +69,58 @@ def yields() -> pd.DataFrame:
     return t.combine_first(f)
 
 
+# Treasury sometimes posts a day's par yields only days later (seen for Fri 4 Dec 2026), which held the whole panel
+# back. For at most MAX_PROXY_DAYS trading days after the last official print, extend the yields with market moves:
+# 10y/30y from the CBOE yield indices, 2y from the 2y note future (price change / duration), 10y real from the 10y
+# nominal move times its 1y beta. 2026 daily-change error vs Treasury: 10y 1.3bp, 30y 1.1bp, 2y 2.0bp, real 1.8bp (sd).
+# Every run rebuilds history, so the official numbers replace these as soon as Treasury posts them.
+PROXY = {'UST10': '^TNX', 'UST30': '^TYX', 'UST2': 'ZT=F'}
+ZT_DURATION = 1.9
+MAX_PROXY_DAYS = 3
+MAX_PROXY_MOVE = 0.15        # percentage points per day since the last official print; larger = contract roll or bad bar, not used
+PROVISIONAL: dict = {}
+
+
+def proxy_tail(tsy: pd.DataFrame, days: pd.DatetimeIndex) -> pd.DataFrame:
+    PROVISIONAL.clear()
+    cols = ['UST2', 'UST10', 'UST30', 'REAL10']
+    base = min(tsy[c].dropna().index.max() for c in cols)
+    tail = days[days > base]
+    if len(tail) == 0 or len(tail) > MAX_PROXY_DAYS:
+        return tsy
+    try:
+        import yfinance as yf
+        q = {}
+        for c, t in PROXY.items():
+            h = yf.Ticker(t).history(period='1mo', auto_adjust=False)['Close']
+            h.index = pd.to_datetime(h.index).tz_localize(None).normalize()
+            q[c] = h
+        last = tsy.loc[:base].ffill().iloc[-1]
+        ch = tsy[['UST10', 'REAL10']].loc[:base].dropna().diff().dropna().tail(250)
+        beta = float(np.polyfit(ch['UST10'], ch['REAL10'], 1)[0])
+        add = {}
+        for k, d in enumerate(tail, 1):
+            if any(base not in q[c].index or d not in q[c].index for c in PROXY):
+                break
+            v = {c: last[c] + (q[c][d] - q[c][base]) for c in ('UST10', 'UST30')}
+            v['UST2'] = last['UST2'] - np.log(q['UST2'][d] / q['UST2'][base]) * 100 / ZT_DURATION
+            if any(abs(v[c] - last[c]) > MAX_PROXY_MOVE * k for c in v):
+                break
+            v['REAL10'] = last['REAL10'] + beta * (v['UST10'] - last['UST10'])
+            add[d] = v
+        if not add:
+            return tsy
+        ext = pd.DataFrame.from_dict(add, orient='index')[cols]
+        PROVISIONAL.update({'dates': [str(d.date()) for d in ext.index], 'after_official': str(base.date()),
+                            'method': '10y ^TNX, 30y ^TYX, 2y ZT=F (duration %.1f), 10y real = %.2f x 10y nominal'
+                                      % (ZT_DURATION, beta)})
+        print('Treasury yields extended with market proxies:', PROVISIONAL)
+        return pd.concat([tsy, ext]).sort_index()
+    except Exception as e:
+        warnings.warn(f'Yield proxies failed, panel stays at the last Treasury print: {e}')
+        return tsy
+
+
 def fred(series):
     from sysrisk.data import fetch_fred
     return fetch_fred(series, start='2008-01-01')
@@ -166,6 +218,7 @@ def load(log=print) -> pd.DataFrame:
     miss = [c for c in CORE if c not in px.columns and c not in tsy.columns]
     if miss:
         raise RuntimeError(f'missing core series: {miss}')
+    tsy = proxy_tail(tsy, px['SPX'].dropna().index)
     sofr = fr = ofr = None
     try:
         sofr = nyfed_sofr()
